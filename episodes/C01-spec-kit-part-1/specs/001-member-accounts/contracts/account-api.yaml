@@ -1,0 +1,247 @@
+openapi: 3.1.0
+info:
+  title: Membership Site Account API
+  version: 0.1.0
+  description: |
+    Server-side endpoints for feature 001-member-accounts. Sign-in and sign-out
+    themselves go to the sign-in provider through the SignInProvider interface
+    (see sign-in-provider.md); this API covers sign-up, email confirmation,
+    confirmation resends and the signed-in account read.
+
+    Rules for every response:
+    - `Cache-Control: no-store` (research R-11).
+    - Responses never contain a password, a token hash or another account's
+      details (FR-006, FR-021).
+    - Errors use the `Problem` shape. `code` values are stable; the web app
+      maps them to the wording in ui-routes.md.
+servers:
+  - url: /api
+paths:
+  /sign-up:
+    post:
+      operationId: signUp
+      summary: Create an account and send a confirmation email (FR-001 to FR-005, FR-022)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Credentials'
+      responses:
+        '201':
+          description: Account created and confirmation email sent (AC1.1, AC1.2).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    const: check_email
+        '409':
+          description: |
+            The email is already registered. Exactly the same body is returned whether
+            the existing account is confirmed or unconfirmed, and whether or not an
+            FR-022 confirmation was sent (FR-003, AC1.3). The existing account and
+            password are unchanged (AC1.4).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                code: email_registered
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /confirm-email:
+    post:
+      operationId: confirmEmail
+      summary: Use a confirmation token from an email link (FR-007 to FR-010, FR-022)
+      description: |
+        Called by the /confirm-email page with the token taken from the URL fragment.
+        It is a POST so link-prefetching scanners can't trigger it (research R-09).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              additionalProperties: false
+              properties:
+                token:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{43}$'
+      responses:
+        '200':
+          description: The email is confirmed now (AC2.1), or it was already confirmed (AC2.2).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result]
+                properties:
+                  result:
+                    enum: [confirmed, already_confirmed]
+        '400':
+          description: The link is invalid, altered, expired or superseded. Nothing changed (FR-009).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                code: link_unusable
+        '503':
+          description: |
+            An FR-022 password replacement couldn't be completed at the sign-in provider.
+            Nothing changed and the link still works; the person is asked to try again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                code: try_again
+  /confirmation-email:
+    post:
+      operationId: resendConfirmation
+      summary: Ask for a new confirmation email from the notice (FR-012, AC2.4)
+      security:
+        - signInToken: []
+      responses:
+        '202':
+          description: A new confirmation email has been sent. Earlier links stop working.
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '409':
+          description: The email is already confirmed, so no email is sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                code: already_confirmed
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /me:
+    get:
+      operationId: getMe
+      summary: The signed-in person's own account (FR-011, FR-013, FR-014, FR-019)
+      description: |
+        Runs as app_member with app.auth_subject set from the verified token, so
+        row-level security returns only the caller's row (research R-05).
+      security:
+        - signInToken: []
+      responses:
+        '200':
+          description: The caller's account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+components:
+  securitySchemes:
+    signInToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token issued by the sign-in provider (criterion P8).
+  schemas:
+    Credentials:
+      type: object
+      required: [email, password]
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+          description: |
+            Trimmed and lowercased by the server before use (FR-002). After
+            normalisation it must match the format rule in research R-07 and be at
+            most 254 characters.
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+          description: At least 8 characters, no character-mix rules (FR-004). Never logged.
+    Me:
+      type: object
+      required: [id, email, emailConfirmed, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          description: Normalised email.
+        emailConfirmed:
+          type: boolean
+          description: When false, the web app shows the confirmation notice (FR-011).
+        createdAt:
+          type: string
+          format: date-time
+    FieldError:
+      type: object
+      required: [field, code]
+      properties:
+        field:
+          enum: [email, password]
+        code:
+          enum: [required, invalid_format, too_short, too_long]
+    Problem:
+      type: object
+      required: [code]
+      properties:
+        code:
+          type: string
+          enum:
+            - email_registered
+            - validation_failed
+            - link_unusable
+            - try_again
+            - already_confirmed
+            - rate_limited
+            - not_signed_in
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldError'
+        retryAfterSeconds:
+          type: integer
+          minimum: 1
+  responses:
+    ValidationFailed:
+      description: No account was created. Says which field to fix and why (FR-004, AC1.5).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            code: validation_failed
+            errors:
+              - field: password
+                code: required
+    RateLimited:
+      description: Too many requests. The page says how long to wait (FR-012, research R-10).
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            code: rate_limited
+            retryAfterSeconds: 42
+    NotSignedIn:
+      description: Missing, invalid or expired access token. No account data is returned.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            code: not_signed_in
