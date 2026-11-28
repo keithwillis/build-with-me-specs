@@ -18,3 +18,7 @@ Everything from C01 (see [C01's README](../C01-spec-kit-part-1/README.md)), plus
 ## Use it
 
 Copy `constitution.md` to `.specify/memory/constitution.md` in a project with Spec Kit installed, and copy `specs/` into the project root. Then run `/speckit.implement` to generate your own code. If you use a different database host or sign-in provider from the one named in `tasks.md`, run `/speckit.tasks` again with yours first.
+
+## License
+
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Use, change and share these files, including in commercial work, as long as you say where they came from: "Based on the iCodedThat Build with me spec files (icodedthat.com)." Full repository: https://github.com/keithwillis/build-with-me-specs

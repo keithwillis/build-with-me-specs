@@ -26,3 +26,7 @@ The files in `notes/` are my own habit, not part of Spec Kit.
 ## Use it
 
 Copy `constitution.md` to `.specify/memory/constitution.md` in a project with Spec Kit installed, and copy `specs/` into the project root. Then run `/speckit.tasks`, which is where C02 picks up.
+
+## License
+
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Use, change and share these files, including in commercial work, as long as you say where they came from: "Based on the iCodedThat Build with me spec files (icodedthat.com)." Full repository: https://github.com/keithwillis/build-with-me-specs
