@@ -55,7 +55,7 @@ Never put keys or passwords in these files or in your repository. Keep them in a
 
 ## Versions
 
-The files were made with Spec Kit 1.3.4. Each episode's README says which version made it. Spec Kit changes quickly, so a newer version may word things differently or have different commands. For example, tasks-to-issues moved out of Spec Kit's core into its GitHub extension.
+C01's files were made with Spec Kit 1.3.4, and C02 on uses 1.4.5. Each episode's README says which version made it. Spec Kit changes quickly, so a newer version may word things differently or have different commands. For example, tasks-to-issues moved out of Spec Kit's core into its GitHub extension.
 
 ## Ground rules
 

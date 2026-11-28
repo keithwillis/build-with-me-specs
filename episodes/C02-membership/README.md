@@ -4,6 +4,7 @@
 
 **Video:** GitHub Spec Kit Tutorial Part 2: Build a Members Area *(coming soon)*
 **Feature:** 001, member accounts, the same feature as C01.
+**Spec Kit:** 1.4.5.
 **Commands covered:** tasks, analyze, checklist, implement, converge.
 
 ## What's new since C01
