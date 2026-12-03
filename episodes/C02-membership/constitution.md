@@ -1,21 +1,17 @@
 <!--
 SYNC IMPACT REPORT
-- Version change: (unversioned template) → 1.0.0
-- Modified principles (template placeholder → new title):
-  - [PRINCIPLE_1_NAME] → I. Member Data Isolation in the Database (NON-NEGOTIABLE)
-  - [PRINCIPLE_2_NAME] → II. No Secrets in the Repository (NON-NEGOTIABLE)
-  - [PRINCIPLE_3_NAME] → III. Accessible Pages
-  - [PRINCIPLE_4_NAME] → IV. One Documented Setup
-  - [PRINCIPLE_5_NAME] → removed (user specified four principles)
+- Version change: 1.0.0 → 1.1.0 (MINOR: one new principle added; nothing removed or redefined)
+- Modified principles: none renamed or redefined (I–IV unchanged)
 - Added sections:
-  - Security & Data Constraints (was [SECTION_2_NAME])
-  - Development Workflow & Quality Gates (was [SECTION_3_NAME])
-- Removed sections: none (fifth principle slot dropped)
+  - Principle V. Mobile First (phone-first design, works at 360px with no horizontal
+    scrolling, tap targets at least 44×44 CSS px, no hover-only interactions)
+  - Development Workflow & Quality Gates: new gate 5 for the Principle V checks
+- Removed sections: none
 - Templates: not modified by this command (they read the constitution at runtime)
-- Deferred TODOs:
-  - PROJECT_NAME inferred as "Membership Site" from the directory name; rename if a product
-    name exists.
-  - RATIFICATION_DATE set to 2026-11-10 (first adoption); change it if an earlier date applies.
+- Deferred TODOs: none
+  - Note: the 44×44 CSS px tap target size is a concrete value picked for "big enough to tap"
+    (it goes further than the WCAG 2.2 AA minimum of 24×24). Change it if a different size
+    is wanted.
 -->
 
 # Membership Site Constitution
@@ -88,6 +84,26 @@ documented setup path.
 Rationale: a setup that only one person can run is a single point of failure. A
 reproducible setup lets anyone contribute, review, and verify the other principles.
 
+### V. Mobile First
+
+Every page MUST be designed for a phone first and then widened for larger screens.
+
+- Base styles target the narrowest screen. Larger layouts are added with `min-width` media
+  queries, not by shrinking a desktop layout.
+- Every page and state MUST work at a viewport 360 CSS pixels wide with no horizontal
+  scrolling: no content cut off, overlapping, or wider than the viewport. Wide content such as
+  tables MUST reflow or scroll inside its own container.
+- Every button, link, and other interactive control MUST have a tap target at least
+  44×44 CSS pixels, or enough spacing that the 44×44 area around it touches no other target.
+- Interactions MUST NOT depend on hover. Menus, tooltips, and anything else revealed on hover
+  MUST also open by tap and by keyboard focus. No information or action is available only on
+  hover.
+- Automated checks MUST load every route at a 360px-wide viewport in CI and fail if the page
+  scrolls horizontally or a tap target is smaller than the minimum.
+
+Rationale: many members will use the site on a phone. A design that starts on a phone keeps
+working there, while a desktop design shrunk down usually breaks.
+
 ## Security & Data Constraints
 
 - Authentication is required for any route that returns member data. Unauthenticated
@@ -106,6 +122,8 @@ A pull request merges only when all of these pass:
 2. Secret scan with no findings (Principle II).
 3. Automated accessibility checks with zero violations on every route (Principle III).
 4. Setup documentation that matches the change (Principle IV).
+5. Mobile checks at a 360px viewport: no horizontal scrolling and no undersized tap targets
+   on every route (Principle V).
 
 Specs and plans MUST include a Constitution Check that states how the feature meets each
 principle. Any deviation MUST be justified there and approved before implementation.
@@ -123,4 +141,4 @@ This constitution overrides other project practices where they conflict.
 - **Compliance**: every pull request review MUST confirm the quality gates above. Principles
   marked NON-NEGOTIABLE cannot be waived per feature; changing them requires an amendment.
 
-**Version**: 1.0.0 | **Ratified**: 2026-11-10 | **Last Amended**: 2026-11-10
+**Version**: 1.1.0 | **Ratified**: 2026-11-10 | **Last Amended**: 2026-11-28

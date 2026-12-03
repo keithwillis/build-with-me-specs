@@ -1,8 +1,21 @@
 # Phase 0 Research: Member Accounts
 
-**Feature**: `001-member-accounts` | **Date**: 2026-11-24 | **Plan**: [plan.md](./plan.md)
+**Feature**: `001-member-accounts` | **Date**: 2026-11-24, revised 2026-11-28 (twice) | **Plan**: [plan.md](./plan.md)
 
-The user fixed three technology choices: a React front end, a Postgres database with row-level security, and a hosted sign-in service. Every document in this feature refers to the vendors generically as **the database host**, **the sign-in provider** and **the email delivery service**. Specific vendors are chosen at deployment time against the selection criteria below (R-03, R-13, R-14).
+The user fixed three technology choices: a React front end, a Postgres database with row-level security, and a hosted sign-in service. Every document in this feature refers to the vendors generically as **the database host**, **the sign-in provider** and **the email delivery service**. The vendors are named only in tasks.md.
+
+**Revisions 2026-11-28**:
+
+- **First revision**: the chosen sign-in provider is used as it comes on its free plan. It comes from the same vendor as the database host and keeps its accounts in its own schema inside the site's Postgres database. It ships a local stack (its CLI) that runs the same sign-in service, Postgres and a mail catcher in Docker.
+- **Second revision**: the spec owner's decisions.
+  - A **backend for frontend** holds every session's credentials, and the browser gets only a session cookie.
+  - Sign-out ends every session on every device.
+  - Sessions end after 7 days idle or 30 days at most.
+  - A nightly export from CI replaces the backups the free plan lacks.
+  - Email goes through the chosen email delivery service as custom SMTP.
+  - The free-plan settings were checked against the provider's docs and on its local stack (R-03).
+
+  R-01–R-04, R-06, R-08–R-11 and R-13–R-16 are rewritten for these, and R-17 and R-18 are new. R-05, R-07 and R-12 keep their decisions.
 
 Each entry records the decision, why it was chosen, and the alternatives considered.
 
@@ -12,82 +25,110 @@ Each entry records the decision, why it was chosen, and the alternatives conside
 
 **Decision**: Three parts.
 
-1. **Web app**: a React single-page app that renders every page in this feature.
-2. **Account API**: a small server-side TypeScript service. It runs the steps a browser can't be trusted with: sign-up, email confirmation, confirmation resends and the signed-in "who am I" read.
-3. **Postgres database** on the database host. It holds the member account record and the confirmation and rate-limit records, and row-level security protects all of them.
+1. **Web app**: a React single-page app that renders every page in this feature. It talks only to the backend, on the same origin. It never calls the sign-in provider and never holds its credentials.
+2. **Backend for frontend (the backend)**: a TypeScript service that grew out of the account API. It runs every sign-in step on the visitor's behalf: sign-up, sign-in, sign-out, confirmation, resend, password reset, setting a password and `GET /api/me`. It calls the sign-in provider with only the public publishable key. It keeps each session's provider credentials encrypted in the database (R-17), and gives the browser one `__Host-` session cookie. It enforces the per-address limits (R-10) and the session limits (R-11). It holds no admin credential for the provider.
+3. **Postgres database** on the database host. It holds the provider's own schema (managed by the provider) and the site's `account` schema. Row-level security protects the site's tables. Triggers keep the site's tables in step with the provider's account store (R-06).
 
-The sign-in provider checks passwords and issues and ends sessions. The browser talks to it directly for sign-in and sign-out.
+The pages and the backend are served from one origin: Vite proxies `/api` locally, and one host serves both hosted.
 
 **Rationale**:
 
-- The spec's sign-up rules can't run in the browser. FR-003 needs a duplicate check, FR-022 needs a pending password and FR-012 needs rate limits. They also need the sign-in provider's admin credentials, which must stay server-side.
-- Keeping password checks and sessions with the sign-in provider is the point of using a hosted service. The site never sees a stored password hash for normal sign-in.
-- A thin account API that works with any Postgres host avoids depending on one host's built-in data API.
+- The spec owner requires that the browser never holds the sign-in credentials (spec FR-028), so a server has to hold them.
+- The provider's free plan has no idle or absolute session timeouts. The backend owns the sessions, so it can enforce 7 days and 30 days itself (spec FR-027).
+- The provider's per-address limits would see only the backend's address. The backend sees the real visitor address, so it enforces the limits itself (R-10).
 
 **Alternatives considered**:
 
-- *Browser talks straight to the database host's built-in data API using the provider's token*: fewer moving parts, but it ties the design to hosts that offer such an API. It also still needs server-side code for sign-up and FR-022.
-- *Backend-for-frontend that proxies every sign-in call and keeps provider tokens server-side*: stronger protection against token theft, but it means building session storage and cookie encryption ourselves. That can come later without changing the contracts in this plan.
+- *Browser talks to the provider directly* (the first revision): the browser would hold the tokens, which the spec owner rejected.
+- *Pass the visitor's address to the provider*: the provider honours `Sb-Forwarded-For` only on requests made with its **secret key**, and only after enabling "IP address forwarding". That would put an admin credential on the backend, so it is rejected.
+- *Keep tokens in an encrypted cookie instead of a server-side store*: the spec owner asked for the tokens to stay on the server, and a server-side store is also what lets sign-out end every device at once.
 
 ---
 
 ## R-02: Who owns the email confirmation flow
 
-**Decision**: The site runs the confirmation flow itself, not the sign-in provider. The account API creates the confirmation token, stores only its hash, sends the email through the email delivery service, and marks the account confirmed in both the database and the sign-in provider. The sign-in provider's own confirmation emails are turned off.
+**Decision**: The sign-in provider owns the link, with "confirm email" switched on. It creates the link, stores and checks the secret, sends the email through custom SMTP (R-14), and refuses password sign-in until the email is confirmed.
 
-**Rationale**: The provider's standard flow can't meet several requirements:
+The confirmation page reads `token_hash` from the URL fragment and posts it to the backend. The backend calls the provider's verify, and the `disable_signup_password` trigger empties the sign-up password in the same transaction (R-06). The backend then signs that verify session out at the provider, asks the provider for a password reset email, and creates no backend session (spec FR-007).
 
-- FR-008 needs a distinct "already confirmed" message.
-- FR-009 needs an invalid-link page that offers a way to get a new link.
-- FR-012 sets exact resend limits.
-- FR-022 replaces the password when a newer sign-up's link is opened.
-- FR-020 and Principle III require our own accessible pages and emails.
+**Rationale**: This is the provider's free-plan behaviour with the spec owner's squatting rule on top. The template is editable on the free plan, so the link keeps the secret in the fragment (R-09).
 
-Owning the flow also keeps confirmation state in our database, where later features (08, 09) read it.
+**Consequences accepted in the spec**:
 
-**Alternatives considered**: *Use the provider's built-in confirmation*. That is less code, but FR-022 and FR-008 would need provider-specific workarounds, and the message wording would be out of our control.
-
----
-
-## R-03: Sign-in provider selection criteria
-
-**Decision**: Whichever sign-in provider is chosen MUST offer all of the following. A provider that misses one is rejected.
-
-| # | Capability | Needed for |
-|---|------------|-----------|
-| P1 | Email + password sign-in from our own form through an SDK or API, with no redirect to a hosted page required | FR-014, FR-020, Principle III |
-| P2 | One indistinguishable error for wrong password and unknown email (we also map every failure to one message ourselves) | FR-015, SC-006 |
-| P3 | Configurable per-account failed-attempt throttling, set to 10 failures in 15 minutes, that doesn't reveal whether the email exists | FR-016 |
-| P4 | Admin API: create a user with an unverified email, mark an email verified, look a user up by email | FR-001, FR-007 |
-| P5 | Admin API: set a user's password from a pre-computed hash (argon2id preferred, bcrypt acceptable) | FR-022 with FR-006 |
-| P6 | Admin API: revoke all sessions for a user | FR-022 (see R-08) |
-| P7 | Built-in confirmation emails can be turned off | R-02 |
-| P8 | Signed access tokens (JWT) verifiable from a published key set, with a stable subject identifier | Principle I, R-05 |
-| P9 | Refresh-token idle expiry set to 30 days, and sign-out revokes the refresh token | Spec assumption (30-day session), FR-017 |
-| P10 | Treats emails case-insensitively, or accepts our normalised email as given | FR-002 |
-
-**Rationale**: These are the points where a hosted service could quietly break the spec. P5 matters most: FR-022 must hold the newer password until its link is opened, but FR-006 forbids storing it in any reversible form. So the site hashes it, and the provider has to accept that hash.
-
-**Fallback if P5 can't be met**: the confirmation page would have to ask for the newer password again. That changes FR-022's behaviour, so it would need a spec change before implementation. It is not an assumption of this plan.
+- an unconfirmed account can't sign in (FR-011);
+- a used link looks the same as an invalid one (FR-008);
+- links last 1 hour (FR-009);
+- every new member gets two emails, the confirmation and then the reset.
 
 ---
 
-## R-04: Running locally without the hosted sign-in provider (Principle IV)
+## R-03: Free-plan capabilities, and the check of 2026-11-28
 
-**Decision**: Every sign-in provider call goes through one interface, `SignInProvider`, defined in [contracts/sign-in-provider.md](./contracts/sign-in-provider.md). There are two adapters:
+**Decision**: The design relies only on these free-plan capabilities.
 
-- **`hosted`**: wraps the chosen sign-in provider's SDK and admin API. Used in staging and production.
-- **`local`**: a sign-in emulator shipped in this repository. It stores users in a dev-only `local_signin` schema, hashes passwords with argon2id, signs JWTs with a key generated at setup, and applies the same throttling and error rules. It runs inside the account API only when `SIGNIN_PROVIDER=local`, and the production build excludes it.
+| # | Capability (free plan) | Used for |
+|---|------------------------|----------|
+| F1 | Email and password sign-up and sign-in through the provider's auth REST API, called by the backend with the publishable key | FR-001, FR-014 |
+| F2 | "Confirm email" on: confirmation email from an editable template, password sign-in refused until confirmed, a resend call | FR-005, FR-007, FR-011, FR-012 |
+| F3 | Minimum password length setting (8), no character-type rules | FR-004 |
+| F4 | Per-address rate limits that can be changed (raised to ceilings for the whole site, R-10), and one email per address per 60 seconds | FR-012, FR-016, FR-026 |
+| F5 | Custom SMTP, so emails go through the email delivery service | R-14 |
+| F6 | Access-token lifetime setting (900 seconds) and asymmetric signing keys published as a key set | FR-027, FR-031 |
+| F7 | Refresh-token rotation | FR-027 |
+| F8 | Sign-out scopes `global`, `local` and `others`, called with the user's access token | FR-017, FR-036 |
+| F9 | A local stack (CLI) running the same sign-in service, Postgres and a mail catcher, configured from a committed `config.toml` | Principle IV, FR-035 |
+| F10 | Triggers on the provider's user table, created by the database owner role | FR-007, FR-024 |
 
-The same contract test suite runs against both adapters. CI runs it against `local` on every pull request, and the staging pipeline runs it against `hosted`.
+**Not available on the free plan**, per the provider's pricing page:
 
-**Rationale**: Principle IV forbids a setup that needs private credentials or production systems. Each contributor would otherwise need their own hosted tenant and keys. The contract suite keeps the emulator honest.
+- the password verification hook;
+- leaked-password protection;
+- session time-box and inactivity timeouts;
+- automatic backups and point-in-time recovery.
+
+The built-in email service delivers only to the project team, at 2 an hour.
+
+**Check results, 2026-11-28.** Each setting was checked against the provider's docs, and on a throwaway local stack (CLI v2.98.1) set up as plan.md "Provider settings" describes.
+
+| Setting or behaviour | Docs | Local stack | Result |
+|----------------------|------|-------------|--------|
+| "Confirm email" on | `auth.email.enable_confirmations` | Settings report confirmations on; sign-up returns no session | ✓ |
+| Minimum password length 8 | Setting exists; no key on the config docs page | `auth.minimum_password_length = 8` exists; a 7-character password gets `422 weak_password` | ✓ |
+| Passwords over 72 characters | Not stated | 73 characters gets `400 validation_failed` ("cannot be longer than 72 characters") | ✓ refused (characters, not bytes; the backend checks bytes) |
+| Access token 900 s, asymmetric key | `auth.jwt_expiry`, max one week; JWKS at `/auth/v1/.well-known/jwks.json` | `exp − iat = 900`, `alg` ES256; the key set has one EC P-256 key. the CLI's signing-key generator needs an existing keys file (`[]`) | ✓ |
+| Refresh-token rotation and reuse | `enable_refresh_token_rotation`, `refresh_token_reuse_interval = 10`; docs say reuse revokes the session | Reusing an older token gets `400 refresh_token_already_used`, but the newest token **still works**. Reusing the immediate parent after 11 s returned `200` | ✗ The session isn't revoked on reuse. Spec FR-027 no longer relies on it |
+| One email per address per 60 s | `auth.email.max_frequency` (docs default "1m"; the generated config has "1s") | Set to "1m": a resend or repeat sign-up within 60 s gets `429 over_email_send_rate_limit` | ✓ (the backend maps a sign-up 429 to the FR-003 response) |
+| Link lifetime 1 hour | `auth.email.otp_expiry = 3600`, maximum not stated | Default kept; expiry not timed | Hosted check |
+| Templates (confirmation, recovery) with `token_hash` in the fragment | `auth.email.template.<type>.subject/content_path`, `{{ .TokenHash }}`, `{{ .SiteURL }}` | Both arrive with the set subject and the fragment link; a plain-text part is also present | ✓ |
+| Sign-up for a registered email | Not stated | Unconfirmed: `200`, new link sent after 60 s, password unchanged. Confirmed: `422 user_already_exists` | ✓ for unconfirmed; the backend maps the confirmed case to the FR-003 response |
+| Unconfirmed sign-in | Not stated | Correct password: `400 email_not_confirmed`. Wrong password: `400 invalid_credentials`, the same as an unknown email | ✓ |
+| A newer link replaces older ones; a used link is refused | Not stated | Both get `403 otp_expired` | ✓ |
+| Verify signs in | Not stated | `200` with a session (`amr` `otp`) | ✓ (the backend signs that session out, R-02) |
+| Trigger on the provider's user table; empty hash refuses sign-in | Not stated | `postgres` can create the `BEFORE UPDATE` trigger. After confirming, the hash is empty and both the sign-up and the repeat passwords get `invalid_credentials` | ✓ |
+| Recovery link, then set password | Template and `type=recovery` | Recovery verify gives a session; `PUT /user` sets the password; the new password signs in | ✓ |
+| Sign-out `others` and `global` | Documented | `others`: other sessions refused, the current one works. `global`: refreshes on every device refused; the old access token gets `403` from the provider | ✓ |
+| Deleting the user's provider sessions | Not stated | `DELETE` on the session table as `postgres` makes its refresh tokens fail | ✓ |
+| Data API excludes `account` | `api.schemas` | A request for an unlisted `account` schema gets `406 PGRST106` | ✓ |
+| Per-address limits (sign-up 30 per 5 min, token 150 per 5 min) | Documented and customizable; plan restriction not stated | 35 sign-ups and 40 failed sign-ins from one address were **not** refused | Not enforced locally. Hosted check |
+| Site-wide email limit with custom SMTP | `auth.rate_limit.email_sent`, needs SMTP | Not testable with the local mail catcher | Hosted check |
+| Rate-limit changes, custom SMTP, templates and signing keys allowed on the free plan | Custom SMTP "Included" on Free; the rest not stated | n/a | Hosted check |
+
+The CLI version that was checked names the mail catcher section `[inbucket]` (later versions call it `[local_smtp]`).
+
+**Pre-launch hosted check**: every row marked "Hosted check" above, plus every row of plan.md "Provider settings", is confirmed on the hosted project before launch (tasks.md). If one fails, it goes back to the spec owner.
+
+---
+
+## R-04: Running locally (Principle IV)
+
+**Decision**: Local runs and CI use the sign-in provider's local stack, started with its CLI (an npm dev dependency, run through `npx`). It runs Auth, Postgres 17 (`db.major_version`), the Data API, Studio and the mail catcher, all in Docker. The committed `config.toml` holds every setting the spec depends on, and both email templates live in the repository. The backend runs locally on port 8787, with Vite proxying `/api` to it from port 5173, so the cookie is same-origin. dbmate applies the site's migrations to the local stack's Postgres.
+
+**Rationale**: The same software runs locally and hosted, so FR-035 needs a settings comparison, not a second adapter. No hosted account or credential is needed locally.
 
 **Alternatives considered**:
 
-- *A shared development tenant*: needs credentials to be shared, which breaks Principle II and Principle IV.
-- *Per-developer free tenants*: undocumented setup drift, and the setup would depend on an outside account.
-- *A generic OpenID Connect mock server*: it doesn't cover the admin operations (P4–P6) or the throttling.
+- *An in-repository emulator*: it would have to copy the provider's behaviour exactly.
+- *A shared hosted development project*: needs shared credentials, which breaks Principles II and IV.
 
 ---
 
@@ -95,9 +136,9 @@ The same contract test suite runs against both adapters. CI runs it against `loc
 
 **Decision**:
 
-1. For each member request, the account API verifies the sign-in provider's access token: signature against the provider's published keys, plus issuer, audience and expiry.
+1. For each member request, the backend verifies the session's access token: signature against the provider's published keys, plus issuer, audience and expiry.
 2. It then opens a transaction on a connection that logs in as `app_member`, a role with `NOBYPASSRLS` that owns nothing.
-3. Inside that transaction it runs `set_config('app.auth_subject', <verified subject>, true)`. The setting lasts only until the transaction ends.
+3. Inside that transaction it runs `set_config('app.auth_subject', <verified subject>, true)`. The setting lasts only until the transaction ends. For session rows it also sets `app.session_hash` (R-17).
 4. Policies compare rows to `app.current_subject()`, which reads that setting and returns NULL when it isn't set. Every policy is written so that NULL matches no row. With no subject, every row is denied.
 
 **Rationale**: This works the same on any Postgres host and meets Principle I. Even if application code forgets a `WHERE` clause, the database still returns only the caller's row. Because the setting is transaction-local, a pooled connection can't carry one member's identity into the next request.
@@ -110,30 +151,28 @@ The same contract test suite runs against both adapters. CI runs it against `loc
 
 ---
 
-## R-06: Pre-sign-in flows and the system role
+## R-06: Triggers on the provider's user table (the audited path)
 
-**Decision**: Some flows have no signed-in member: sign-up, opening a confirmation link, and the account API's half of a resend. These run as `account_system`, a login role that:
+**Decision**: Three triggers on the provider's user table, with functions owned by `account_fn`, which can't log in, doesn't bypass row-level security and doesn't own any table:
 
-- does **not** bypass row-level security (`NOBYPASSRLS`, not a table owner);
-- has **no direct table privileges**, only `EXECUTE` on a small set of functions in the `account` schema (`register_signup`, `issue_confirmation`, `consume_confirmation`, `record_resend_request`);
-- never returns another account's data to the caller, only result codes;
-- writes an `auth_events` audit row on every call.
+- **`sync_member_created`**, after insert: adds an unconfirmed `account.members` row with the normalised email and the user ID as `auth_subject`.
+- **`disable_signup_password`**, before update of the email confirmation time, when it goes from NULL to a time: empties the row's stored password hash, so the sign-up password stops working in the same transaction (spec FR-007). Checked on the local stack (R-03).
+- **`sync_member_confirmed`**, after the same update: sets `email_confirmed_at` on the matching unconfirmed row.
 
-The functions are `SECURITY DEFINER`, but they are owned by `account_fn`. That role can't log in, doesn't bypass row-level security and doesn't own any table. The tables are owned by the migration role and have `FORCE ROW LEVEL SECURITY` set, so the policies apply even to code running as `account_fn`. The policies that let `account_fn` reach rows are written for that role alone, limited to specific columns and specific operations. It has no `DELETE`, and its only `UPDATE` on `members` sets `email_confirmed_at` from NULL to a time. Details are in [data-model.md](./data-model.md).
+No role has `EXECUTE` on the functions. They are `SECURITY DEFINER` with forced row-level security and column-limited `TO account_fn` policies. Each run writes an `auth_events` row. The triggers are created by the database host's owner role (`postgres`), the only role that can attach triggers to the provider's schema.
 
-**Rationale**: Principle I forbids roles that bypass policies from serving requests. A visitor's sign-up must still check whether *some* account already holds an email (FR-003, FR-022). This design keeps every request subject to policies. It narrows cross-account reach to what the spec requires and makes it auditable. It is recorded in the plan's Constitution Check for reviewer sign-off.
+**Rationale**: The provider runs the cross-account steps (duplicate check, confirmation, resend) itself. The site's own cross-account writes are this sync and the one password-hash write. Triggers can't be called with chosen inputs.
 
 **Alternatives considered**:
 
-- *`SECURITY DEFINER` functions owned by the table owner*: the common pattern, but the table owner bypasses row-level security unless it is forced, which Principle I doesn't allow for request handling.
-- *Granting `account_system` table privileges directly*: then any query the account API sends could reach those rows, not only the reviewed functions.
-- *Duplicate check only through the sign-in provider's admin lookup*: that leaves the race in SC-005 to the provider and splits the source of truth.
+- *The backend calls the provider's admin API to change the password*: needs the secret key.
+- *A provider "before user created" hook*: runs before the user exists.
 
 ---
 
 ## R-07: Email normalisation and duplicate prevention
 
-**Decision**: `normalise(email) = lower(trim(email))`, using Unicode-aware lowercase, applied in the account API before any use and enforced again in the database with a `CHECK (email_normalized = lower(btrim(email_normalized)))`. A `UNIQUE` index on `members.email_normalized` makes a second account for the same email impossible, even when two sign-ups race (SC-005). The normalised form is what the site sends to the sign-in provider and shows in the signed-in view.
+**Decision**: `normalise(email) = lower(trim(email))`, using Unicode-aware lowercase. The web app and the backend apply it before calling the sign-in provider (sign-up, sign-in, resend, reset). The sync trigger applies `lower(btrim(...))` again when it writes `members.email_normalized`, which a `CHECK` enforces. Two unique indexes make a second account for the same email impossible, even when two sign-ups race (SC-005): the provider's own unique email index, and one on `members.email_normalized`. The normalised form is what the site sends to the sign-in provider and shows in the signed-in view.
 
 **Rationale**: FR-002 asks for case- and space-insensitive matching. A database constraint is the only check that holds under concurrent requests.
 
@@ -142,80 +181,68 @@ The functions are `SECURITY DEFINER`, but they are owned by `account_fn`. That r
 - *`citext` column*: works, but the extension isn't enabled on every host.
 - *Stripping dots or plus-tags*: not asked for, and it would merge real addresses.
 
-**Format check (FR-004)**: one `@`, a non-empty local part, a domain with at least one dot, no spaces, at most 254 characters. Browser and server use the same rule, implemented in the shared `validation` package.
+**Format and password checks (FR-004)**: one `@`, a non-empty local part, a domain with at least one dot, no spaces, at most 254 characters. Passwords must be 8 characters to 72 bytes. The shared `validation` package runs these checks in the web app's forms and again in the backend for every request.
 
 ---
 
-## R-08: FR-022, re-sign-up on an unconfirmed account
+## R-08: Repeat sign-up for an existing email
 
-**Decision**:
+**Decision**: The backend calls the provider's sign-up exactly as for a new email, and always answers with the FR-003 response. Several provider results map to that same response:
 
-1. Sign-up for an email whose account is unconfirmed returns the **same** "already registered, try signing in" response as for a confirmed account (FR-003).
-2. If the resend limits allow (FR-012), the account API also hashes the new password with argon2id, issues a new confirmation that carries `pending_password_hash`, and marks every earlier unused confirmation for that account as superseded. Superseding clears their pending hashes.
-3. When the new link is opened, the account API, in this order:
-   1. sets the password at the sign-in provider from the hash (P5);
-   2. revokes the account's sessions at the provider (P6);
-   3. marks the account confirmed;
-   4. clears the pending hash.
-   Steps 1–2 are retried until they succeed before the database commit. If they fail, the link stays usable and the person sees a "try again" message.
-4. If the limits block the resend, the response is unchanged and no confirmation is issued. The account stays as it was.
-5. Expired confirmations have their pending hash cleared. This happens during each sign-up and resend, and in a scheduled cleanup (`npm run db:cleanup`, run hourly by the deployment's scheduler).
+- `200`, which covers a new email and an unconfirmed repeat (the provider re-sends the link);
+- `422 user_already_exists`, for a confirmed email;
+- `429 over_email_send_rate_limit`, for a repeat within 60 seconds.
 
-**Rationale**:
+The backend's own per-address limit gives the only visible 429.
 
-- Revoking sessions means whoever signed up first with someone else's address loses access once the real owner confirms.
-- The pending password is stored only as a one-way hash (FR-006) and discarded when its link expires or is replaced, as FR-022 requires.
-- A resend requested from the notice by whoever is signed in replaces the link, so it also discards the newer password. This matches "discarded if the link … is replaced".
+**Rationale**: It hides registration (FR-003). The checks in R-03 confirmed each result.
 
 ---
 
-## R-09: Confirmation tokens
+## R-09: Confirmation and password reset links
 
 **Decision**:
 
-- 32 bytes from a cryptographically secure random generator, base64url-encoded (43 characters).
-- Only the SHA-256 hash is stored.
-- Valid for 24 hours. Issuing a new token for the account supersedes the old ones.
-- The email link is `{SITE_URL}/confirm-email#token=<token>`. The token sits in the URL *fragment*, so it never reaches server or CDN logs (FR-021), and the page removes it from the address bar with `history.replaceState`.
-- The page confirms with a `POST`, so email security scanners that prefetch links can't use up or trigger a confirmation.
+- The provider generates the secrets, stores and checks them, and expires them after 1 hour (`otp_expiry`, default).
+- The templates build `{SITE_URL}/confirm-email#token_hash=…&type=signup` and `{SITE_URL}/set-password#token_hash=…&type=recovery`. The secret sits in the URL fragment, so it never reaches any server log (FR-021, FR-032).
+- The page reads the secret, removes it with `history.replaceState`, and posts it to the backend in a JSON body. The backend calls the provider's verify. The `POST` stops email scanners that prefetch links from using it up.
 
-**Outcome order** when a token is presented:
-
-1. **unknown**: the hash doesn't match → `unusable`.
-2. **already confirmed**: the account is already confirmed → `already_confirmed`, nothing changes. This holds even if the token is expired or superseded (FR-008, AC2.2).
-3. **expired or superseded** → `unusable`, with a pointer to sign in and ask for a new email (FR-009).
-4. Otherwise → `confirmed`.
-
-**Rationale**: With 256 bits of randomness the token can't be guessed (FR-010). The hash maps to exactly one account, so a link works only for the account it was sent to.
+**Rationale**: The provider's defaults meet FR-010. The fragment and the `POST` keep the secret out of logs.
 
 ---
 
 ## R-10: Rate limits
 
-**Decision**:
+**Decision**: The backend enforces the per-address limits on the real visitor address, taken from the hosting platform's trusted forwarded-for header, and never from a header the client can set. It counts them in `account.rate_events`, using HMAC-SHA-256 of the address keyed with `RATE_LIMIT_SECRET`, kept for 1 hour.
 
-- **Confirmation emails (FR-012)**: at most 1 per 60 seconds and 5 per rolling hour per account. The count comes from `email_confirmations.sent_at` and covers both resends and FR-022 sends. A blocked resend from the notice returns `429` with `retryAfterSeconds`, and the page says how long to wait.
-- **Sign-up attempts per client network address**: 20 per hour, using a hashed address stored for 24 hours. This limits use of sign-up to discover which emails are registered, as the spec's assumptions anticipate.
-- **Failed sign-ins (FR-016)**: enforced by the sign-in provider (P3) and copied exactly in the local emulator. The browser shows the same generic message whether or not throttling applies.
+- **Sign-in (FR-016)**: 150 attempts per 5 minutes per address. A refusal maps to `signin.invalid`.
+- **Sign-up, resend and reset requests (FR-026)**: 30 per 5 minutes per address, shared. A refusal maps to `rate.signup`, `resend.wait` or `reset.wait`.
 
-**Rationale**: Counting rows the site already keeps means no extra infrastructure, such as a separate cache, that local setup would have to run.
+The provider's own limits, set identically in `config.toml` and hosted (FR-035):
+
+- **Per-address limits as site-wide ceilings**: the provider sees only the backend's address, so these are set high enough for the whole site's peak, as plan choices. `sign_in_sign_ups = 600` and `token_verifications = 600` per 5 minutes. `token_refresh = 1800` per 5 minutes covers password sign-in and refreshes, which is roughly 5,000 active sessions refreshing every 15 minutes.
+- **Per email address**: `max_frequency = "1m"`.
+- **Site-wide email**: `email_sent = 30` per hour (the default with custom SMTP). The email delivery service's free plan also caps mail at 100 a day and 3,000 a month (R-14).
+
+**Rationale**: The provider can't tell visitors apart behind the backend without its secret key (R-01). If the ceilings were left at the defaults, about 150 token requests in 5 minutes across the whole site would lock everyone out.
 
 ---
 
-## R-11: Sessions, sign-out and the back button (FR-017, FR-018, SC-008)
+## R-11: Sessions, sign-out and the back button (FR-017, FR-018, FR-027, FR-028, SC-008)
 
 **Decision**:
 
-- The sign-in provider's SDK manages the session. The access token stays in memory only. The refresh token is stored the way the provider's SDK recommends, ideally an `HttpOnly` cookie on the provider's domain.
-- Sign-out:
-  1. calls the provider's sign-out, which revokes the refresh token;
-  2. clears the in-memory query cache and auth state;
-  3. replaces the current history entry with `/`.
-- The account API sends `Cache-Control: no-store` on every response. The web host sends `Cache-Control: no-store` on `index.html`.
-- The app listens for `pageshow` with `event.persisted === true` (pages restored from the back/forward cache) and checks the session again before rendering anything account-specific.
-- Account details are only rendered from a fresh `GET /api/me`, never from browser storage.
+- **Sign-in**: the backend runs the password grant, verifies the access token, and stores the access and refresh tokens encrypted in `account.web_sessions` (R-17). It sets `__Host-session=<random 32 bytes, base64url>` with `HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=2592000`. Nothing about the session is put in browser storage.
+- **Each request**: the backend looks the session up by the SHA-256 of the cookie value. Expired rows are invisible, because the policy only shows rows used in the last 7 days and started in the last 30 days. If the access token is close to expiry, the backend refreshes it and stores the rotated pair. It updates `last_seen_at` at most once a minute.
+- **Sign-out**: the backend calls the provider's logout with `scope=global` using the session's access token, refreshing it first if needed. It deletes every `web_sessions` row for the member, clears the cookie, and returns `204`. If the provider can't be reached, the rows are still deleted (spec FR-017).
+- **Expiry**: `npm run db:cleanup` ends expired sessions at the provider (refresh, then `logout?scope=local`) and deletes them.
+- **Cross-tab**: after sign-out the page posts on a `BroadcastChannel('session')`. Other tabs drop their account data and re-check `GET /api/me` within 2 seconds. Other devices get 401 on their next request.
+- **Caching and the back button**: the backend sends `Cache-Control: no-store` on every response, and so does the web host on `index.html`. The app re-checks the session on `pageshow` with `event.persisted`. Account details are only rendered from a fresh `GET /api/me`.
+- **Cross-site request forgery (FR-030)**: the cookie is `SameSite=Strict`. Every state-changing request must carry `Origin: SITE_URL` and `Content-Type: application/json`. No CORS headers are ever sent.
 
-**Rationale**: A single-page app can show stale signed-in content after Back if the browser restores the page from its back/forward cache. Re-checking on `pageshow`, combined with `no-store`, closes that gap. Playwright tests the scenario in a real browser.
+**Rationale**: The spec owner's decisions (Clarifications 2026-11-28). Server-held tokens make every-device sign-out and the 7-day and 30-day limits enforceable by the site's own database, not by the provider's paid-plan timeouts.
+
+**Alternatives considered**: *The provider's time-box and inactivity settings*: these are on its paid plan. The site stays on the free plan, and they can be switched on as a second layer after an upgrade.
 
 ---
 
@@ -224,7 +251,7 @@ The functions are `SECURITY DEFINER`, but they are owned by `account_fn`. That r
 **Decision**:
 
 - React 19 with TypeScript 5.9, built with Vite 7, routed with React Router 7 in data/SPA mode.
-- Forms are plain controlled components with the shared `validation` package. No form library: there are only two forms, and labelled fields with linked errors are simplest to get right by hand.
+- Forms are plain controlled components with the shared `validation` package. No form library: the forms are few and small, and labelled fields with linked errors are simplest to get right by hand.
 - Server state uses TanStack Query 5, so the sign-out cache clear is a single call.
 - Styling uses CSS Modules with design tokens that are checked for WCAG 2.2 AA contrast.
 
@@ -234,27 +261,27 @@ The functions are `SECURITY DEFINER`, but they are owned by `account_fn`. That r
 - A field's error is linked with `aria-describedby` and the field gets `aria-invalid="true"`.
 - When a submit fails, an error summary at the top of the form receives focus and links to each field.
 - Status messages ("check your email", "confirmed") go in an `aria-live="polite"` region, and focus moves to the page heading.
-- The confirmation notice is a landmark `region` with a heading and a real `<button>`.
 - Focus is always visible, and all targets are at least 24×24 px (WCAG 2.2 target size).
 
-**Alternatives considered**: Next.js or another server-rendering framework. It would bring a server runtime, and this feature doesn't need server rendering. The account API is already the server part.
+**Alternatives considered**: Next.js or another server-rendering framework. It would bring a server runtime, and this feature doesn't need server rendering. The backend is already the server part.
 
 ---
 
-## R-13: Database host selection criteria
+## R-13: Database host
 
-**Decision**: The database host MUST provide:
+**Decision**: The database host is the same vendor as the sign-in provider, and its Postgres holds both the provider's schema and the site's `account` schema. It MUST provide:
 
-- Postgres 17 or later. Local and CI use the same major version.
+- Postgres 17 or later. The local stack uses the same major version.
 - Ability to create roles with `NOBYPASSRLS` and to `FORCE ROW LEVEL SECURITY`.
+- Ability to create triggers on the provider's user table (R-06).
 - TLS connections.
-- Separate credentials for the migration role and the runtime roles.
-- Automated backups.
+- Separate credentials for the migration role, the runtime role and the backup export.
 - Transaction-mode connection pooling that keeps `set_config(..., true)` scoped to the transaction.
+- A way to keep the site's schemas out of its generated data API, and to revoke its built-in roles' access to them (FR-033).
 
-No host-specific extensions are used.
+Automated backups are no longer a host requirement. The free plan has none, so the site makes its own (R-18).
 
-**Rationale**: The design (R-05, R-06) depends only on standard Postgres features, so any host meeting this list works.
+**Rationale**: The design depends only on standard Postgres features plus the provider's schema being in the same database.
 
 ---
 
@@ -262,17 +289,14 @@ No host-specific extensions are used.
 
 **Decision**:
 
-- The email delivery service is behind an `EmailSender` interface with two adapters:
-  - **`smtp`**: local development, pointed at Mailpit in Docker Compose so emails can be seen at `http://localhost:8025`;
-  - **`hosted`**: the chosen email delivery service's API.
-- Emails are sent from the account API within the request, with up to 3 retries using exponential backoff.
-- Every send records a delivery ID, used to measure SC-002 from the service's delivery events.
-- Templates are plain text plus simple, accessible HTML: real link text, a `lang` attribute, no image-only content.
-- Emails never contain the password (FR-006, FR-021).
+- The sign-in provider sends every email in this feature through custom SMTP. Locally that is the local stack's mail catcher. Hosted, it is the email delivery service's SMTP endpoint: implicit TLS on port 465, username and password per its docs, with the password being an API key stored only in the provider's SMTP settings (FR-034).
+- Both templates are committed next to `config.toml` and applied to the hosted project from the same files. They are accessible HTML with no images, and the provider also adds a plain-text part (R-03).
+- SC-002 is measured from Mailpit arrival times locally, and in staging from the email delivery service's `email.delivered` webhook events (one endpoint is allowed on its free plan).
+- **Capacity**: the email delivery service's free plan allows 100 emails a day, 3,000 a month and 3 domains. Each new member uses 2 emails (confirmation and reset), so about 50 sign-ups a day. When this binds, the paid plan is the upgrade path.
 
-**Selection criteria**: an API with delivery-status events or webhooks, and support for SPF, DKIM and DMARC on the site's sending domain.
+**Selection criteria (met)**: SMTP sending, delivery events, and SPF, DKIM and DMARC on the sending domain.
 
-**Rationale**: Sending within the request keeps the system simple and gets well inside the 2-minute target (SC-002). If volume grows, an outbox table can be added behind the same interface.
+**Rationale**: The provider's built-in mail delivers only to project team addresses, at 2 an hour. Custom SMTP is included on its free plan.
 
 ---
 
@@ -282,12 +306,13 @@ No host-specific extensions are used.
 
 | Layer | Tool | Covers |
 |-------|------|--------|
-| Shared validation and unit | Vitest | Email normalisation, format rules, password length, message mapping |
+| Shared validation and unit | Vitest | Email normalisation, format rules, password length, message mapping, cookie and token encryption helpers |
 | Web components | Vitest + Testing Library + `vitest-axe` | Field labelling, error linking, focus management |
-| Account API | Vitest + Fastify `inject` against a real local Postgres | Every endpoint in [contracts/account-api.yaml](./contracts/account-api.yaml), FR-022 sequence, rate limits |
-| Database isolation (Principle I) | Vitest with `pg`, connecting as `app_member` and `account_system` | Member A can't read, insert, update or delete member B's rows, with no subject set, and through raw SQL without filters; `account_system` can't read tables directly |
-| Sign-in provider contract | Vitest suite in `api/tests/contract/` | Same suite against `local` (CI) and `hosted` (staging) |
-| End to end + accessibility | Playwright + `@axe-core/playwright` | Every AC1.1–AC4.2 plus edge cases; axe on every route and state; back button after sign-out; keyboard-only path |
+| Backend | Vitest + Fastify `inject` against the local stack | Every endpoint in [contracts/account-api.yaml](./contracts/account-api.yaml), cookie attributes, forgery checks, per-address limits, session limits with a controlled clock, every-device sign-out, failing closed, log redaction |
+| Database isolation (Principle I) | Vitest with `pg`, connecting as `app_member` and as the host's built-in roles | Member A can't read, insert, update or delete member B's rows, with no subject set, and through raw SQL without filters; a session row is readable only with its own hash and within its limits; the triggers' limits; the built-in roles have no access |
+| Sign-in provider contract | Vitest suite in `api/tests/contract/` | The behaviours in R-03 and the settings in R-10 and R-11, run against the local stack (CI) and the hosted project (staging), plus a settings comparison (FR-035) |
+| End to end + accessibility | Playwright + `@axe-core/playwright` | Every AC plus edge cases; axe on every route and state; back button after sign-out; keyboard-only path; no tokens in browser storage |
+| Backup (FR-037) | CI job + restore rehearsal | Nightly export succeeds and is encrypted off-site; restore into a throwaway stack brings back the account count and the canary account signs in |
 | Secrets (Principle II) | gitleaks in CI and as a pre-commit hook | Blocks merge on any finding |
 
 **Rationale**: These are the gates the constitution requires, using one test runner (Vitest) for everything except the browser.
@@ -298,9 +323,46 @@ No host-specific extensions are used.
 
 **Decision**:
 
-- Plain SQL migrations, managed with `dbmate`. It is a single binary: in local setup and CI it runs from the Docker Compose `migrate` service, so contributors don't install it themselves.
-- Dev-only migrations for the `local_signin` schema live in a separate directory (`db/dev-migrations/`), which production never runs.
+- Plain SQL migrations for the site's schemas, managed with `dbmate`, run from a Docker Compose `migrate` service against the local stack's Postgres, and against the hosted database in deployment. The sign-in provider's own schema is managed by the provider and never migrated by us.
+- The local stack's `config.toml` and email templates are committed. A setting changed there must be changed the same way hosted (FR-035, checked by the contract suite).
 - The repository is an npm workspaces monorepo: `web`, `api`, `packages/validation`, `db`, `e2e`.
 - Node 24 LTS, pinned in `.nvmrc` and `engines`.
 
-**Rationale**: Plain SQL keeps every row-level security policy readable in the same migration as its table (Principle I). Running the tools in Docker avoids undocumented local installs (Principle IV).
+**Rationale**: Plain SQL keeps every row-level security policy readable in the same migration as its table (Principle I). Running the tools in Docker or through `npx` avoids undocumented local installs (Principle IV).
+
+---
+
+## R-17: The backend's session store
+
+**Decision**: Table `account.web_sessions` (data-model.md), one row per signed-in browser.
+
+- The cookie value is 32 random bytes, and only its SHA-256 is stored.
+- The provider's access and refresh tokens are stored encrypted with AES-256-GCM, under `SESSION_ENCRYPTION_KEY`, with a key ID for rotation.
+- Row-level security lets `app_member` see a row only when two things hold:
+  - `session_hash = app.current_session_hash()`;
+  - `last_seen_at > now() − 7 days AND created_at > now() − 30 days`.
+- `app_member` may delete every row of its own verified subject (sign-out on every device), and may insert only a row whose subject and hash match the transaction's settings.
+
+**Rationale**: Holding the cookie is the capability, so the database lets each request reach only its own row, and expired rows can't be read even if application code is wrong (Principle I, spec FR-019, FR-027). Postgres is already part of the stack, so no extra session store is needed for local setup.
+
+**Alternatives considered**:
+
+- *An in-memory store*: it is lost on restart and not shared across instances.
+- *Redis*: another service for local setup and hosting.
+
+---
+
+## R-18: Backups on the free plan (FR-037)
+
+**Decision**:
+
+- **Schedule and command**: a scheduled CI workflow runs nightly. It connects with `BACKUP_DATABASE_URL`, the database owner role over a direct TLS connection, and runs `pg_dump` with Postgres 17 client tools on the provider's auth schema and the site's `account` and `app` schemas. It also runs the provider CLI's `db dump --role-only` for roles. The provider CLI's `db dump` skips the auth schema by default, so it isn't used for data.
+- **Encryption**: the dump is streamed through `age`, encrypting to a committed public key. The private key is held offline by the owner, never in CI.
+- **Storage**: the encrypted file is uploaded to off-site object storage at a different vendor from the database host, under a write-only credential, with a 30-day lifecycle rule. No CI artifact is kept.
+- **Audit**: one `backup_run` audit row per run.
+- **Failure**: the workflow fails, and GitHub notifies the owner.
+- **Restore rehearsal**: before launch, a manual CI workflow starts a throwaway local stack inside the CI runner, restores the latest export with the private key supplied for that run only, and checks two things: the account count matches the count recorded at export, and the synthetic canary account signs in. The runner is then deleted. A restore is never done on a developer machine.
+
+**Rationale**: The provider's docs recommend regular exports for free-plan projects. A nightly job may also count as activity, which free projects need, because they pause after a week without any.
+
+**Alternatives considered**: *Upgrade to the paid plan for its daily backups*: the spec owner chose to stay on the free plan for now.

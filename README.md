@@ -16,7 +16,7 @@ There's one folder per episode, under `episodes/`. **Each folder is complete on 
 | Episode | Video | Feature | Spec Kit commands covered | Folder |
 |---|---|---|---|---|
 | C01 | [Spec Driven Development: Make Claude Code Build It Right](https://youtu.be/SpluH7HP0OE) | Member accounts: from an empty folder to a finished plan | constitution, specify, clarify, plan | [`episodes/C01-spec-kit-part-1`](episodes/C01-spec-kit-part-1) |
-| C02 | GitHub Spec Kit Tutorial Part 2: Build a Members Area *(coming soon)* | Member accounts: from the plan to working, checked code | tasks, analyze, checklist, implement, converge | [`episodes/C02-membership`](episodes/C02-membership) |
+| C02 | [GitHub Spec Kit Tutorial Part 2: Build a Members Area](https://youtu.be/w9b609PH9T0) *(out December 8)* | Member accounts: from the plan to working, checked code | tasks, analyze, checklist, implement, converge | [`episodes/C02-membership`](episodes/C02-membership) |
 
 Every Tuesday after C02 builds one small feature from the backlog, and gets its own folder here.
 

@@ -1,27 +1,42 @@
 openapi: 3.1.0
 info:
-  title: Membership Site Account API
-  version: 0.1.0
+  title: Membership Site Backend (backend for frontend)
+  version: 0.3.0
   description: |
-    Server-side endpoints for feature 001-member-accounts. Sign-in and sign-out
-    themselves go to the sign-in provider through the SignInProvider interface
-    (see sign-in-provider.md); this API covers sign-up, email confirmation,
-    confirmation resends and the signed-in account read.
+    The backend for frontend for feature 001-member-accounts (revised
+    2026-11-28, spec FR-027 to FR-030, research R-01, R-11, R-17). The browser
+    talks only to these endpoints, on the site's own origin. The backend calls
+    the sign-in provider on the visitor's behalf (see sign-in-provider.md) and
+    keeps the provider's tokens on the server. The browser gets only the
+    `__Host-session` cookie.
 
     Rules for every response:
     - `Cache-Control: no-store` (research R-11).
-    - Responses never contain a password, a token hash or another account's
-      details (FR-006, FR-021).
+    - Responses never contain a password, a provider token, a session cookie
+      value or another account's details (FR-006, FR-021, FR-028).
     - Errors use the `Problem` shape. `code` values are stable; the web app
       maps them to the wording in ui-routes.md.
+    - Same origin only. No CORS headers are ever sent. Every POST must carry
+      `Origin` equal to `SITE_URL` and `Content-Type: application/json`, or
+      it gets 403 `origin_not_allowed` and nothing is done (FR-030).
+    - The session cookie is `__Host-session=<43 base64url chars>; HttpOnly;
+      Secure; SameSite=Strict; Path=/; Max-Age=2592000`. Only its SHA-256 is
+      stored (FR-028).
+    - A session is refused after 7 days without use or 30 days after it
+      started (FR-027). An expired or unknown cookie is treated as no
+      session, and the response clears it.
+    - Per visitor network address (FR-016, FR-026): `POST /sign-in` allows
+      150 per 5 minutes. `POST /sign-up`, `/confirmation-email` and
+      `/password-reset` share 30 per 5 minutes.
+    - Logs never contain an email address, password, confirmation or reset
+      token, provider token, cookie value or encryption key (FR-021).
 servers:
   - url: /api
 paths:
   /sign-up:
     post:
       operationId: signUp
-      summary: Create an account and send a confirmation email (FR-001 to FR-005, FR-022)
-      security: []
+      summary: Create an account and have a confirmation email sent (FR-001 to FR-005)
       requestBody:
         required: true
         content:
@@ -29,8 +44,12 @@ paths:
             schema:
               $ref: '#/components/schemas/Credentials'
       responses:
-        '201':
-          description: Account created and confirmation email sent (AC1.1, AC1.2).
+        '202':
+          description: |
+            The same response for a new email and a registered one, confirmed or
+            unconfirmed (FR-003, research R-08). The provider's
+            `user_already_exists` and `over_email_send_rate_limit` results also
+            give this response.
           content:
             application/json:
               schema:
@@ -39,101 +58,196 @@ paths:
                 properties:
                   status:
                     const: check_email
-        '409':
+        '403':
+          $ref: '#/components/responses/OriginNotAllowed'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /sign-in:
+    post:
+      operationId: signIn
+      summary: Sign in and start a session (FR-011, FR-014 to FR-016, FR-028)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Credentials'
+      responses:
+        '204':
+          description: Signed in. Sets the `__Host-session` cookie.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+        '401':
           description: |
-            The email is already registered. Exactly the same body is returned whether
-            the existing account is confirmed or unconfirmed, and whether or not an
-            FR-022 confirmation was sent (FR-003, AC1.3). The existing account and
-            password are unchanged (AC1.4).
+            Wrong password, unknown email, or the per-address limit was reached.
+            The body is byte-identical in every case (FR-015, FR-016, SC-006).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Problem'
               example:
-                code: email_registered
+                code: invalid_credentials
+        '403':
+          $ref: '#/components/responses/OriginNotAllowed'
+        '409':
+          description: |
+            The password is correct but the email isn't confirmed (FR-011). Only
+            returned with the correct password. No session is started.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                code: email_not_confirmed
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /sign-out:
+    post:
+      operationId: signOut
+      summary: End every session the account has, on every device (FR-017)
+      description: |
+        Calls the provider's logout with `scope=global` using this session's
+        access token, then deletes every web session of the account and clears
+        the cookie. If the provider can't be reached, the web sessions are still
+        deleted. With no valid session it still returns 204 and clears the cookie.
+      responses:
+        '204':
+          description: Signed out everywhere. The cookie is cleared.
+        '403':
+          $ref: '#/components/responses/OriginNotAllowed'
+  /confirm-email:
+    post:
+      operationId: confirmEmail
+      summary: Use a confirmation link (FR-007 to FR-010, FR-032)
+      description: |
+        Verifies the link at the provider. The database empties the sign-up
+        password in the same transaction. The backend then signs out the
+        provider session that verify created, starts no web session, and asks
+        the provider to send a password reset email (FR-007, FR-036).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenHash'
+      responses:
+        '200':
+          description: The email is confirmed and a "Set your password" email is on its way. No cookie is set.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result, email]
+                properties:
+                  result:
+                    const: confirmed
+                  email:
+                    type: string
+                    description: The confirmed address, shown in `confirm.done`.
+        '400':
+          $ref: '#/components/responses/LinkUnusable'
+        '403':
+          $ref: '#/components/responses/OriginNotAllowed'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /confirmation-email:
+    post:
+      operationId: resendConfirmation
+      summary: Ask for a new confirmation email (FR-012, AC2.4)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailOnly'
+      responses:
+        '202':
+          description: The same response whether or not an unconfirmed account exists (FR-012).
+        '403':
+          $ref: '#/components/responses/OriginNotAllowed'
         '422':
           $ref: '#/components/responses/ValidationFailed'
         '429':
           $ref: '#/components/responses/RateLimited'
-  /confirm-email:
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /password-reset:
     post:
-      operationId: confirmEmail
-      summary: Use a confirmation token from an email link (FR-007 to FR-010, FR-022)
+      operationId: requestPasswordReset
+      summary: Ask for a "Set your password" email (FR-036)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailOnly'
+      responses:
+        '202':
+          description: The same response whether or not an account exists (FR-036).
+        '403':
+          $ref: '#/components/responses/OriginNotAllowed'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /set-password:
+    post:
+      operationId: setPassword
+      summary: Set the password from a reset link (FR-029, FR-036, AC2.6)
       description: |
-        Called by the /confirm-email page with the token taken from the URL fragment.
-        It is a POST so link-prefetching scanners can't trigger it (research R-09).
-      security: []
+        Verifies the reset link, saves the password, ends every other session
+        of the account (provider logout with `scope=others`, and every other web
+        session deleted), then starts a web session for this browser.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [token]
+              required: [tokenHash, password]
               additionalProperties: false
               properties:
-                token:
+                tokenHash:
                   type: string
-                  pattern: '^[A-Za-z0-9_-]{43}$'
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 72
       responses:
         '200':
-          description: The email is confirmed now (AC2.1), or it was already confirmed (AC2.2).
-          content:
-            application/json:
+          description: Password set. Sets the `__Host-session` cookie.
+          headers:
+            Set-Cookie:
               schema:
-                type: object
-                required: [result]
-                properties:
-                  result:
-                    enum: [confirmed, already_confirmed]
+                type: string
         '400':
-          description: The link is invalid, altered, expired or superseded. Nothing changed (FR-009).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-              example:
-                code: link_unusable
+          $ref: '#/components/responses/LinkUnusable'
+        '403':
+          $ref: '#/components/responses/OriginNotAllowed'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
         '503':
-          description: |
-            An FR-022 password replacement couldn't be completed at the sign-in provider.
-            Nothing changed and the link still works; the person is asked to try again.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-              example:
-                code: try_again
-  /confirmation-email:
-    post:
-      operationId: resendConfirmation
-      summary: Ask for a new confirmation email from the notice (FR-012, AC2.4)
-      security:
-        - signInToken: []
-      responses:
-        '202':
-          description: A new confirmation email has been sent. Earlier links stop working.
-        '401':
-          $ref: '#/components/responses/NotSignedIn'
-        '409':
-          description: The email is already confirmed, so no email is sent.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Problem'
-              example:
-                code: already_confirmed
-        '429':
-          $ref: '#/components/responses/RateLimited'
+          $ref: '#/components/responses/Unavailable'
   /me:
     get:
       operationId: getMe
-      summary: The signed-in person's own account (FR-011, FR-013, FR-014, FR-019)
+      summary: The signed-in person's own account (FR-014, FR-019, FR-031)
       description: |
-        Runs as app_member with app.auth_subject set from the verified token, so
-        row-level security returns only the caller's row (research R-05).
+        Looks the session up by the cookie's hash under row-level security,
+        refreshes the provider token if needed, verifies it, and reads the
+        caller's row as `app_member` (research R-05, R-17).
       security:
-        - signInToken: []
+        - sessionCookie: []
       responses:
         '200':
           description: The caller's account.
@@ -143,13 +257,15 @@ paths:
                 $ref: '#/components/schemas/Me'
         '401':
           $ref: '#/components/responses/NotSignedIn'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
-    signInToken:
-      type: http
-      scheme: bearer
-      bearerFormat: JWT
-      description: Access token issued by the sign-in provider (criterion P8).
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-session
+      description: Random session identifier. HttpOnly, Secure, SameSite=Strict (FR-028).
   schemas:
     Credentials:
       type: object
@@ -158,15 +274,28 @@ components:
       properties:
         email:
           type: string
-          description: |
-            Trimmed and lowercased by the server before use (FR-002). After
-            normalisation it must match the format rule in research R-07 and be at
-            most 254 characters.
+          description: Trimmed and lowercased by the backend before use (FR-002, research R-07).
         password:
           type: string
           minLength: 8
-          maxLength: 128
-          description: At least 8 characters, no character-mix rules (FR-004). Never logged.
+          maxLength: 72
+          description: |
+            At least 8 characters and at most 72 bytes in UTF-8, checked by the
+            backend (FR-004). Never logged.
+    EmailOnly:
+      type: object
+      required: [email]
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+    TokenHash:
+      type: object
+      required: [tokenHash]
+      additionalProperties: false
+      properties:
+        tokenHash:
+          type: string
     Me:
       type: object
       required: [id, email, emailConfirmed, createdAt]
@@ -179,7 +308,7 @@ components:
           description: Normalised email.
         emailConfirmed:
           type: boolean
-          description: When false, the web app shows the confirmation notice (FR-011).
+          description: Always true in this feature, because only confirmed members can sign in (FR-011).
         createdAt:
           type: string
           format: date-time
@@ -198,13 +327,14 @@ components:
         code:
           type: string
           enum:
-            - email_registered
             - validation_failed
+            - invalid_credentials
+            - email_not_confirmed
             - link_unusable
-            - try_again
-            - already_confirmed
             - rate_limited
             - not_signed_in
+            - origin_not_allowed
+            - unavailable
         errors:
           type: array
           items:
@@ -214,7 +344,7 @@ components:
           minimum: 1
   responses:
     ValidationFailed:
-      description: No account was created. Says which field to fix and why (FR-004, AC1.5).
+      description: Nothing was done. Says which field to fix and why (FR-004, AC1.5).
       content:
         application/json:
           schema:
@@ -223,9 +353,9 @@ components:
             code: validation_failed
             errors:
               - field: password
-                code: required
+                code: too_short
     RateLimited:
-      description: Too many requests. The page says how long to wait (FR-012, research R-10).
+      description: The per-address limit was reached (FR-012, FR-026, FR-036).
       headers:
         Retry-After:
           schema:
@@ -236,12 +366,41 @@ components:
             $ref: '#/components/schemas/Problem'
           example:
             code: rate_limited
-            retryAfterSeconds: 42
+            retryAfterSeconds: 60
+    LinkUnusable:
+      description: The link is invalid, altered, used, replaced or expired. Nothing changed (FR-008, FR-009, FR-036).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            code: link_unusable
     NotSignedIn:
-      description: Missing, invalid or expired access token. No account data is returned.
+      description: |
+        No cookie, an unknown or expired session, or the provider refused the
+        refresh token (in which case the session is deleted). No account data is
+        returned, and the cookie is cleared (FR-027, FR-031).
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Problem'
           example:
             code: not_signed_in
+    OriginNotAllowed:
+      description: The request didn't come from the site's own origin as JSON (FR-030). Nothing was done.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            code: origin_not_allowed
+    Unavailable:
+      description: |
+        The sign-in provider or its key set couldn't be reached. No account data
+        is returned and nothing was changed. The session is kept (FR-031).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            code: unavailable

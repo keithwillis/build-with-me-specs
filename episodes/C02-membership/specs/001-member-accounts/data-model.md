@@ -1,37 +1,46 @@
 # Data Model: Member Accounts
 
-**Feature**: `001-member-accounts` | **Date**: 2026-11-24 | **Plan**: [plan.md](./plan.md) | **Research**: [research.md](./research.md)
+**Feature**: `001-member-accounts` | **Date**: 2026-11-24, revised 2026-11-28 (twice) | **Plan**: [plan.md](./plan.md) | **Research**: [research.md](./research.md)
 
-All tables live in the `account` schema in Postgres on the database host. The sign-in provider holds the credential that sign-in checks (the password hash it stores) and the sessions. The site's database holds everything the spec's rules depend on.
+The site's tables live in the `account` schema in Postgres on the database host. The sign-in provider keeps its own account store in its own schema in the same database: users, password hashes, confirmation secrets and sessions. The provider manages that schema, and the site never migrates or queries it, except for the three triggers below (research R-06; spec FR-007, FR-024). Its exact schema and table names are given in tasks.md.
 
 ## Roles
 
 | Role | Login? | Bypasses RLS? | Owns tables? | Used for |
 |------|--------|---------------|--------------|----------|
-| `app_owner` | Yes (migrations only) | No | Yes | Running migrations. Never used by the running site. |
-| `app_member` | Yes | No | No | Account API requests from a signed-in person. Identity comes from `app.auth_subject` (research R-05). |
-| `account_system` | Yes | No | No | Account API steps that run before sign-in (sign-up, confirmation link) and the resend step. Has `EXECUTE` on the `account` functions below and **no table privileges**. |
-| `account_fn` | No | No | No | Owner of the `SECURITY DEFINER` functions. Reaches rows only through the column grants and `TO account_fn` policies listed below. |
+| `app_owner` | Yes (migrations, cleanup and backup audit only) | No | Yes | Running migrations, the audited cleanup job (`npm run db:cleanup`), and writing the `backup_run` audit row. Never used by the running site. Because every table has `FORCE ROW LEVEL SECURITY`, it reaches rows only through the `TO app_owner` cleanup policies below. |
+| `app_member` | Yes | No | No | Every request the backend makes for a visitor (research R-05, R-17). Identity comes from `app.auth_subject`, and the session row from `app.session_hash`. |
+| `account_fn` | No | No | No | Owner of the three `SECURITY DEFINER` trigger functions (spec FR-024). Reaches the site's rows only through the column grants and `TO account_fn` policies listed below. Its only effect on the provider's store is changing the row being confirmed, inside a `BEFORE` trigger (see below). |
+
+The `account_system` role is removed (revision 2026-11-28): the backend runs no step that crosses accounts.
+
+**The nightly backup export** (spec FR-037, research R-18) connects as the database host's owner role (`postgres`), because it must read the provider's schema as well as the site's. It is an audited admin task (Principle I): it never serves a request, and each run writes a `backup_run` row through `app_owner`. For it, and for `npm run sessions:revoke-all` (FR-034), `postgres` is granted `USAGE` on `account` and `app`, `SELECT` on every `account` table and `DELETE` on `account.web_sessions` (migration 010). `postgres` already bypasses row-level security.
+
+**The database host's built-in roles** (listed in tasks.md) MUST have no privileges on schemas `account` and `app`, and the host's generated data API MUST NOT expose them (spec FR-033). The sign-in provider's own service role owns the provider's schema. It never reads or writes the site's tables, except through the sync triggers, which run as `account_fn`.
 
 Every table below has `ENABLE ROW LEVEL SECURITY` **and** `FORCE ROW LEVEL SECURITY`. With no matching policy, access is denied. Each table and its policies are created in the same migration (Principle I).
 
-Helper: `app.current_subject() RETURNS text` returns `nullif(current_setting('app.auth_subject', true), '')`. A policy that compares a column to it with `=` matches no rows when no subject is set, because the comparison is NULL.
+Helpers:
+
+- `app.current_subject() RETURNS text` returns `nullif(current_setting('app.auth_subject', true), '')`.
+- `app.current_session_hash() RETURNS bytea` returns `decode(nullif(current_setting('app.session_hash', true), ''), 'hex')`.
+- `app.current_client_hash() RETURNS text` returns `nullif(current_setting('app.client_hash', true), '')`.
+
+A policy that compares a column to one of them with `=` matches no rows when the setting isn't set, because the comparison is NULL.
 
 ---
 
 ## Entity: Account (`account.members`)
 
-One row per person who signs up (spec Key Entity "Account").
+One row per person who signs up (spec Key Entity "Account"): the site's copy of the provider's user. The table is called `members` for brevity, but it holds both unconfirmed account holders and confirmed members, as the spec defines them. Only confirmed members can sign in (spec FR-011), so in practice `app_member` only ever serves confirmed rows.
 
 | Column | Type | Rules |
 |--------|------|-------|
 | `id` | `uuid` PK | `DEFAULT gen_random_uuid()` |
 | `email_normalized` | `text` NOT NULL | `UNIQUE`; `CHECK (email_normalized = lower(btrim(email_normalized)))`; `CHECK (length(email_normalized) <= 254)`. FR-002, SC-005 |
-| `auth_subject` | `text` NULL | `UNIQUE`. The sign-in provider's stable user ID. Set straight after the provider user is created, in the same sign-up transaction. |
+| `auth_subject` | `text` NOT NULL | `UNIQUE`. The sign-in provider's stable user ID, written by the create trigger. |
 | `created_at` | `timestamptz` NOT NULL | `DEFAULT now()` |
-| `email_confirmed_at` | `timestamptz` NULL | NULL means unconfirmed (account holder). Set means confirmed (member). |
-
-Constraints: `CHECK (email_confirmed_at IS NULL OR auth_subject IS NOT NULL)`.
+| `email_confirmed_at` | `timestamptz` NULL | NULL means unconfirmed (account holder). Set means confirmed (member). Copied from the provider by the confirm trigger. |
 
 **No password column.** The password lives only at the sign-in provider (FR-006).
 
@@ -41,132 +50,144 @@ Constraints: `CHECK (email_confirmed_at IS NULL OR auth_subject IS NOT NULL)`.
 |------|-------|--------|
 | `app_member` | `SELECT (id, email_normalized, created_at, email_confirmed_at)` | `members_self_select`: `FOR SELECT TO app_member USING (auth_subject = app.current_subject())` |
 | `app_member` | no `INSERT`, `UPDATE` or `DELETE` | none (denied; nothing in this feature lets a member change their account) |
-| `account_fn` | `SELECT (id, email_normalized, auth_subject, email_confirmed_at)` | `members_fn_select`: `FOR SELECT TO account_fn USING (true)`, needed for the duplicate check (FR-003, FR-022) |
-| `account_fn` | `INSERT (email_normalized)` | `members_fn_insert`: `WITH CHECK (email_confirmed_at IS NULL AND auth_subject IS NULL)` |
-| `account_fn` | `UPDATE (auth_subject, email_confirmed_at)` | `members_fn_update`: `USING (email_confirmed_at IS NULL)`. Rows that are already confirmed can't be changed. |
+| `account_fn` | `SELECT (id, auth_subject, email_confirmed_at)` | `members_fn_select`: `FOR SELECT TO account_fn USING (email_confirmed_at IS NULL)`, needed only to find the unconfirmed row to update. `id` is readable so each audit row names its member (implementation note, 2026-11-28). |
+| `account_fn` | `INSERT (email_normalized, auth_subject)` | `members_fn_insert`: `WITH CHECK (email_confirmed_at IS NULL AND auth_subject IS NOT NULL)` |
+| `account_fn` | `UPDATE (email_confirmed_at)` | `members_fn_update`: `USING (email_confirmed_at IS NULL AND auth_subject = nullif(current_setting('account.confirming_subject', true), '')) WITH CHECK (email_confirmed_at IS NOT NULL)`. Rows that are already confirmed can't be changed, and a confirmation can't be cleared. *Implementation note (2026-11-28)*: `sync_member_confirmed` sets the transaction-local `account.confirming_subject` to the user being confirmed and updates with no `WHERE` clause, because an `UPDATE … WHERE` would also check the confirmed new row against `members_fn_select`, which shows only unconfirmed rows. The update therefore reaches only that one row. |
 | `account_fn` | no `DELETE` | none |
+| `app_owner` | keeps its owner privileges | none. Postgres runs the foreign-key checks of `auth_events` and `web_sessions` as this table's owner, so they can't be revoked. With no `TO app_owner` policy and row-level security forced, `app_owner` still reads and changes 0 rows (implementation note, 2026-11-28). |
 
 **State transitions**
 
 ```text
-(none) --register_signup--> UNCONFIRMED --complete_confirmation--> CONFIRMED
-                                ^   |
-                                |   +-- repeat sign-up (FR-022): stays UNCONFIRMED and
-                                |       gets a new confirmation that carries a pending password
-                                +------ resend (FR-012): stays UNCONFIRMED
+(none) --provider creates user (sync_member_created)--> UNCONFIRMED
+UNCONFIRMED --provider confirms email (disable_signup_password, then sync_member_confirmed)--> CONFIRMED, no usable password
+CONFIRMED, no usable password --password set from a reset email (provider)--> CONFIRMED, password set by the address owner
 ```
 
-There is no transition out of CONFIRMED in this feature. Deleting an account comes in feature 04.
+The password state lives only at the provider, not in `members`. A confirmed account can't be signed into until its password is set from a password reset email (spec FR-007, FR-036).
+
+A repeat sign-up or a resend changes nothing here (spec FR-003, FR-012). There is no transition out of CONFIRMED in this feature. Deleting an account comes in feature 04.
 
 ---
 
-## Entity: Email confirmation (`account.email_confirmations`)
+## Sync triggers (the audited path, spec FR-024)
 
-One row per confirmation email sent (spec Key Entity "Email confirmation").
+All three functions are in schema `account`. They are `SECURITY DEFINER`, owned by `account_fn`, with `SET search_path = account, pg_temp`. `EXECUTE` is revoked from `PUBLIC` and granted to no role, so they run only as triggers. They return nothing to any caller and write one `auth_events` row per run. The triggers are created on the provider's user table by a migration run as the database host's owner role, because only it can attach triggers to the provider's schema.
 
-| Column | Type | Rules |
-|--------|------|-------|
-| `id` | `uuid` PK | `DEFAULT gen_random_uuid()` |
-| `member_id` | `uuid` NOT NULL | FK → `members.id` `ON DELETE CASCADE` |
-| `token_hash` | `bytea` NOT NULL | `UNIQUE`. SHA-256 of the 32-byte random token. The raw token is never stored (FR-010). |
-| `reason` | `text` NOT NULL | `CHECK (reason IN ('sign_up','resend','repeat_sign_up'))` |
-| `pending_password_hash` | `text` NULL | argon2id or bcrypt hash of the newer password (FR-022). `CHECK (pending_password_hash IS NULL OR reason = 'repeat_sign_up')` |
-| `sent_at` | `timestamptz` NOT NULL | `DEFAULT now()`. Used for the FR-012 limits. |
-| `expires_at` | `timestamptz` NOT NULL | `sent_at + interval '24 hours'` |
-| `superseded_at` | `timestamptz` NULL | Set when a newer confirmation is issued for the same member |
-| `consumed_at` | `timestamptz` NULL | Set when this link confirms the account |
-| `delivery_id` | `text` NULL | ID returned by the email delivery service, used to measure SC-002 |
-
-Constraints:
-
-- `CHECK (pending_password_hash IS NULL OR (consumed_at IS NULL AND superseded_at IS NULL))`. A pending password never outlives its link.
-- At most one *active* confirmation per member: a partial unique index on `(member_id) WHERE consumed_at IS NULL AND superseded_at IS NULL`.
-
-Index: `(member_id, sent_at DESC)` for the rate-limit count.
-
-**Grants and policies**
-
-| Role | Access |
-|------|--------|
-| `app_member` | **None.** No grants and no policies. Members never read token or password hashes, not even their own. |
-| `account_fn` | `SELECT, INSERT`, and `UPDATE (superseded_at, consumed_at, pending_password_hash, delivery_id)`, with policies `FOR SELECT/INSERT/UPDATE TO account_fn USING (true) WITH CHECK (true)`. No `DELETE` (the cleanup job runs as `app_owner`; see below). |
-
-**State transitions**
-
-```text
-ACTIVE --opened while account unconfirmed--> CONSUMED   (account becomes CONFIRMED)
-ACTIVE --newer confirmation issued---------> SUPERSEDED (pending_password_hash cleared)
-ACTIVE --now() > expires_at----------------> EXPIRED    (derived, not stored; pending hash cleared by cleanup)
-```
-
-**Validation rules (from the spec)**
-
-- Limits on sending (FR-012): a new row for a member is refused if any row for that member has `sent_at > now() - 60s`, or if there are 5 or more with `sent_at > now() - 1h`. This applies to `resend` and `repeat_sign_up`. The first `sign_up` row is always allowed.
-- Outcome order when a link is opened: see research R-09.
+| Function | Trigger | What it does |
+|----------|---------|--------------|
+| `sync_member_created()` | `AFTER INSERT` on the provider's user table, `FOR EACH ROW` | Inserts `(lower(btrim(NEW.email)), NEW.id::text)` into `members`, then writes `member_created`. If the provider inserts a user that is already confirmed (for example if "confirm email" were switched off), `members_fn_insert` refuses the row. The trigger then fails and so does the sign-up, which fails closed. |
+| `disable_signup_password()` | `BEFORE UPDATE OF email_confirmed_at` on the provider's user table, `FOR EACH ROW WHEN (OLD.email_confirmed_at IS NULL AND NEW.email_confirmed_at IS NOT NULL)` | Spec FR-007 (added 2026-11-28). It sets the row's stored password hash (`NEW.encrypted_password` at the provider) to an empty string, which matches no password, so the password entered at sign-up stops working in the same transaction that confirms the email. It writes `signup_password_disabled`. It changes nothing else, and it doesn't touch any other row. It needs no table privilege, because it only changes `NEW`. On the local stack on 2026-11-28, the provider refused password sign-in for an empty hash, and a password set afterwards from a reset email worked (research R-03). Contract cases 9 and 10 keep checking both. |
+| `sync_member_confirmed()` | `AFTER UPDATE OF email_confirmed_at` on the provider's user table, `FOR EACH ROW WHEN (OLD.email_confirmed_at IS NULL AND NEW.email_confirmed_at IS NOT NULL)` | Sets `email_confirmed_at = NEW.email_confirmed_at` on the unconfirmed `members` row whose `auth_subject = NEW.id::text`, then writes `member_confirmed`. If no unconfirmed row matches, it changes nothing and writes `member_confirm_unmatched`. |
 
 ---
 
 ## Entity: Auth event (`account.auth_events`)
 
-An audit trail and the sign-up rate-limit source. It is not a spec entity but supports FR-016 in local mode, research R-10, and the audited cross-account path in research R-06.
+The audit trail for the sync triggers and the cleanup job (spec Key Entity "Audit record", FR-024).
 
 | Column | Type | Rules |
 |--------|------|-------|
 | `id` | `bigint` PK | `GENERATED ALWAYS AS IDENTITY` |
 | `occurred_at` | `timestamptz` NOT NULL | `DEFAULT now()` |
-| `event_type` | `text` NOT NULL | `CHECK` in (`signup_created`, `signup_duplicate`, `signup_rate_limited`, `confirmation_issued`, `confirmation_rate_limited`, `confirmation_consumed`, `confirmation_already_confirmed`, `confirmation_unusable`, `password_replaced`) |
+| `event_type` | `text` NOT NULL | `CHECK` in (`member_created`, `member_confirmed`, `member_confirm_unmatched`, `signup_password_disabled`, `session_expired`, `cleanup_run`, `backup_run`) |
 | `member_id` | `uuid` NULL | FK → `members.id` `ON DELETE SET NULL` |
-| `client_hash` | `text` NULL | HMAC-SHA-256 of the client network address, keyed with `RATE_LIMIT_SECRET`. Cleared after 24 hours. |
 
-There are no free-text or JSON columns, so emails, passwords and tokens can't end up in this table (FR-021).
+There are no free-text, JSON or network-address columns, so emails, passwords, tokens and addresses can't end up in this table (FR-021, FR-024).
 
 **Grants and policies**
 
 | Role | Access |
 |------|--------|
 | `app_member` | None |
-| `account_fn` | `INSERT` with `WITH CHECK (true)`; `SELECT (event_type, occurred_at, client_hash)` with `USING (true)` for the sign-up rate-limit count |
+| `account_fn` | `INSERT (event_type, member_id)` with `events_fn_insert` `WITH CHECK (event_type IN ('member_created', 'member_confirmed', 'member_confirm_unmatched', 'signup_password_disabled'))`. No `SELECT`. |
+| `app_owner` (cleanup only) | `SELECT (id, occurred_at, member_id)` and `UPDATE (member_id)`, the last two only for the `ON DELETE SET NULL` action, which Postgres runs as this table's owner (migration 009; no `UPDATE` policy, so its own updates reach 0 rows); `SELECT (id, occurred_at)` with `events_cleanup_select` `USING (occurred_at < now() - interval '90 days')`; `DELETE` with `events_cleanup_delete` `USING (occurred_at < now() - interval '90 days')`; `INSERT (event_type, member_id)` with `events_cleanup_insert` `WITH CHECK ((event_type IN ('cleanup_run', 'backup_run') AND member_id IS NULL) OR event_type = 'session_expired')` |
 
-Retention: rows older than 90 days are deleted, and `client_hash` is set to NULL after 24 hours. Both happen in `npm run db:cleanup`, which runs as `app_owner` and is the only scheduled admin task.
+Retention: rows older than 90 days are deleted by `npm run db:cleanup`. It runs as `app_owner` through the cleanup policies above. Each run writes one `cleanup_run` row, plus one `session_expired` row per session it ends, so the task is audited. The nightly export writes one `backup_run` row.
+
+Test fixtures that need states the triggers can't produce use a local-only test connection as the local stack's database superuser (`DATABASE_URL_TEST_ADMIN`). It is never set in hosted environments and never used by the running site.
+
+---
+
+## Entity: Web session (`account.web_sessions`)
+
+*Added 2026-11-28 (spec FR-027, FR-028, research R-17).* There is one row per signed-in browser. The backend holds the provider's credentials here, and the browser holds only the cookie.
+
+| Column | Type | Rules |
+|--------|------|-------|
+| `id` | `uuid` PK | `DEFAULT gen_random_uuid()` |
+| `session_hash` | `bytea` NOT NULL | `UNIQUE`. SHA-256 of the 32-byte random cookie value. The cookie value itself is never stored. |
+| `auth_subject` | `text` NOT NULL | The provider user ID, from the verified access token. FK → `members.auth_subject` `ON DELETE CASCADE` |
+| `access_token_enc` | `bytea` NOT NULL | AES-256-GCM ciphertext (nonce ‖ ciphertext ‖ tag) of the provider access token |
+| `refresh_token_enc` | `bytea` NOT NULL | The same for the provider refresh token, replaced on every refresh |
+| `key_id` | `text` NOT NULL | Which `SESSION_ENCRYPTION_KEY` encrypted the row (rotation, FR-034) |
+| `created_at` | `timestamptz` NOT NULL | `DEFAULT now()`. Absolute limit: 30 days |
+| `last_seen_at` | `timestamptz` NOT NULL | `DEFAULT now()`. Updated at most once a minute. Idle limit: 7 days |
+
+Constraint: `CHECK (last_seen_at >= created_at)`.
+
+**Grants and policies**
+
+| Role | Grant | Policy |
+|------|-------|--------|
+| `app_member` | `SELECT`, `UPDATE (access_token_enc, refresh_token_enc, key_id, last_seen_at)` | `sessions_own_select` and `sessions_own_update`: `USING (session_hash = app.current_session_hash() AND last_seen_at > now() - interval '7 days' AND created_at > now() - interval '30 days')`, and the update also has `WITH CHECK (session_hash = app.current_session_hash())`. Only the row matching the presented cookie is visible, and only within its limits. |
+| `app_member` | `INSERT` | `sessions_own_insert`: `WITH CHECK (session_hash = app.current_session_hash() AND auth_subject = app.current_subject())`. The backend sets both settings from the new cookie and the verified token. |
+| `app_member` | `DELETE` | `sessions_own_delete`: `USING (session_hash = app.current_session_hash() OR auth_subject = app.current_subject())`. The first condition ends this session. The second ends every session of the verified owner, for sign-out on every device (FR-017) and for setting a password (FR-036, which keeps the new one). |
+| `app_owner` (cleanup only) | `SELECT (id, auth_subject, access_token_enc, refresh_token_enc, key_id)`, `DELETE` | `sessions_cleanup_select` and `sessions_cleanup_delete`: `USING (last_seen_at <= now() - interval '7 days' OR created_at <= now() - interval '30 days')`. The job reaches only expired rows, ends each at the provider (refresh, then logout with `local` scope), deletes it and writes `session_expired`. |
+
+**State transitions**
+
+```text
+(none) --sign-in or password set--> ACTIVE --request carrying the cookie--> ACTIVE (last_seen_at moves)
+ACTIVE --sign-out on any device--> (deleted, every row of that subject)
+ACTIVE --7 days idle or 30 days old--> EXPIRED (invisible to app_member) --cleanup--> (ended at provider, deleted)
+ACTIVE --provider refuses refresh--> (deleted)
+```
+
+---
+
+## Entity: Rate event (`account.rate_events`)
+
+*Added 2026-11-28 (spec FR-016, FR-026, research R-10).* One row per counted request from a visitor network address. It holds no member data.
+
+| Column | Type | Rules |
+|--------|------|-------|
+| `id` | `bigint` PK | `GENERATED ALWAYS AS IDENTITY` |
+| `client_hash` | `text` NOT NULL | HMAC-SHA-256 of the visitor address, keyed with `RATE_LIMIT_SECRET` |
+| `bucket` | `text` NOT NULL | `CHECK (bucket IN ('sign_in', 'email_request'))`. `email_request` covers sign-up, resend and reset requests |
+| `occurred_at` | `timestamptz` NOT NULL | `DEFAULT now()` |
+
+Index: `(client_hash, bucket, occurred_at DESC)`.
+
+**Grants and policies**
+
+| Role | Access |
+|------|--------|
+| `app_member` | `INSERT` and `SELECT (bucket, occurred_at)` with `rate_own_insert` and `rate_own_select`, `USING` / `WITH CHECK (client_hash = app.current_client_hash())`. The backend can count only the address of the request in hand. |
+| `app_owner` (cleanup only) | `DELETE` with `rate_cleanup_delete` `USING (occurred_at < now() - interval '1 hour')` |
+
+---
+
+## Entity: Email confirmation
+
+This entity is **held by the sign-in provider, not stored in the site's tables** (spec Key Entity "Email confirmation"). The provider creates, stores, checks and expires the secret (1 hour). The site sees it only as the `token_hash` in the link fragment. The confirmation page posts it to the backend, which calls the provider's verify (research R-09). The backend then signs out the provider session that verify creates, keeps no web session for it, and asks the provider to send a password reset email (spec FR-007).
+
+---
+
+## Entity: Password reset link
+
+*Added 2026-11-28.* This entity is **held by the sign-in provider, not stored in the site's tables** (spec Key Entity "Password reset link", FR-036). The provider sends it from the committed recovery template, with `token_hash` in the fragment of `{SITE_URL}/set-password`. It expires after 1 hour, and only the newest works. The set-password page posts it with the new password to the backend. The backend verifies it (type `recovery`), saves the password, and ends every other session for the account: at the provider with `others` scope, and on the site by deleting every other `web_sessions` row for the subject. It then creates a web session for this browser.
 
 ---
 
 ## Entity: Signed-in session
 
-This entity is **held by the sign-in provider, not stored in the site's database** (spec Key Entity "Signed-in session"). The site sees it only as:
+*Changed 2026-11-28.* A signed-in session is a `web_sessions` row (above) plus the provider session whose credentials that row holds (spec Key Entity "Signed-in session"):
 
-- a short-lived access token (JWT) with `sub` = `members.auth_subject`, verified on every account API call (research R-05);
-- a refresh token that the provider SDK manages, with a 30-day idle expiry (provider criterion P9), revoked on sign-out (FR-017) and when FR-022 replaces the password (research R-08).
+- a short-lived access token (JWT) with `sub` = `members.auth_subject`, verified on every request (research R-05). It expires 900 seconds after it is issued (spec FR-027);
+- a refresh token, replaced on every refresh. The provider gives it no expiry on the free plan. Reuse of an old one is refused, but doesn't end the session (research R-03), so nothing relies on that.
 
----
-
-## Functions (the only path `account_system` has)
-
-All are in schema `account`. They are `SECURITY DEFINER`, owned by `account_fn`, with `SET search_path = account, pg_temp`. Only `account_system` has `EXECUTE`, which is revoked from `PUBLIC`. Every function writes an `auth_events` row. None returns another account's email or any personal data. The account API supplies the hashes (password hash, token hash), so plain-text secrets never enter SQL.
-
-| Function | Input | Returns | Notes |
-|----------|-------|---------|-------|
-| `register_signup(email_normalized text, client_hash text)` | | `(outcome text, member_id uuid)`, where outcome ∈ `created`, `duplicate_unconfirmed`, `duplicate_confirmed`, `rate_limited` | `INSERT … ON CONFLICT (email_normalized) DO NOTHING`, then classifies the result. The account API turns both `duplicate_*` outcomes into the same response (FR-003). |
-| `attach_auth_subject(member_id uuid, auth_subject text)` | | `void` | Only when `auth_subject IS NULL`. Called in the same transaction as `register_signup`, after the provider user is created. |
-| `issue_confirmation(member_id uuid, reason text, token_hash bytea, pending_password_hash text)` | | `(outcome text, confirmation_id uuid, retry_after_seconds int)`, where outcome ∈ `issued`, `rate_limited`, `already_confirmed` | Supersedes earlier active rows for the member and clears their pending hashes. Applies the FR-012 limits. |
-| `issue_confirmation_for_subject(auth_subject text, token_hash bytea)` | | same as above | Resend from the notice. The account API passes the verified token subject, never a value from the request body. |
-| `record_delivery(confirmation_id uuid, delivery_id text)` | | `void` | |
-| `begin_confirmation(token_hash bytea)` | | `(outcome text, confirmation_id uuid, member_id uuid, auth_subject text, pending_password_hash text)`, where outcome ∈ `confirmable`, `already_confirmed`, `unusable` | Locks the row with `SELECT … FOR UPDATE`. Follows the outcome order in research R-09. |
-| `complete_confirmation(confirmation_id uuid)` | | `void` | Sets `consumed_at`, sets `members.email_confirmed_at = now()`, and clears `pending_password_hash`. Called only after the provider calls succeed (research R-08). |
-
----
-
-## Dev-only: local sign-in emulator (`local_signin` schema)
-
-This schema is created by `db/dev-migrations/` only, and only when `SIGNIN_PROVIDER=local` (research R-04). It is never deployed.
-
-| Table | Purpose |
-|-------|---------|
-| `local_signin.users` | `subject uuid PK`, `email text UNIQUE`, `password_hash text` (argon2id), `email_verified bool` |
-| `local_signin.refresh_tokens` | `token_hash bytea PK`, `subject`, `last_used_at`, `revoked_at`; idle expiry of 30 days |
-| `local_signin.failed_attempts` | `email text`, `attempted_at`; 10 failures in 15 minutes pauses sign-in for that email for 15 minutes (FR-016) |
-
-The emulator connects as a separate dev role, `local_signin_svc`, which has privileges on this schema only.
+Neither token ever reaches the browser (spec FR-028). To end every session after a credential exposure, two things are deleted: every `web_sessions` row (as the database host's owner role), and every row in the provider's session table (spec FR-034, tasks.md).
 
 ---
 
@@ -174,11 +195,16 @@ The emulator connects as a separate dev role, `local_signin_svc`, which has priv
 
 | Requirement | Where it is enforced |
 |-------------|----------------------|
-| FR-002, SC-005 | `members.email_normalized` UNIQUE + CHECK |
-| FR-003 | `register_signup` outcome mapping, plus the account API's single response |
-| FR-006, FR-021 | No password columns; only hashes; `auth_events` has no free text |
-| FR-007–FR-010 | `email_confirmations`, `begin_confirmation`, `complete_confirmation` |
-| FR-011, FR-013 | `members.email_confirmed_at`, read by `GET /api/me` |
-| FR-012 | `issue_confirmation*` limit check |
-| FR-019, Principle I | `members_self_select` policy; no `app_member` access to the other tables |
-| FR-022 | `pending_password_hash` lifecycle and its CHECK constraints |
+| FR-002, SC-005 | `members.email_normalized` UNIQUE + CHECK, plus the provider's own unique email |
+| FR-003, FR-008–FR-012 | The sign-in provider (research R-02, R-08, R-09, R-10); the `members` state changes only through the triggers |
+| FR-007, SC-015 | `disable_signup_password` in the confirming transaction; the backend ends the verify session and requests the reset email |
+| FR-036 | The provider's recovery flow; logout with `others` scope and deletion of the other `web_sessions` rows after the password is saved |
+| FR-006, FR-021 | No password columns; `auth_events` has no free text |
+| FR-011, FR-013 | The provider refuses sign-in until confirmed; `members.email_confirmed_at` copied by `sync_member_confirmed` |
+| FR-019, Principle I, SC-010 | `members_self_select` policy; no `app_member` access to `auth_events`; `app.current_subject()` turns an empty subject into NULL, and a subject for no account matches no row; built-in host roles have no privileges |
+| FR-024 | `account_fn` trigger functions (including the one write to the provider's store, `disable_signup_password`) with no `EXECUTE` grant, column-limited policies (no delete, confirmed rows unchangeable, no pre-confirmed insert), one `auth_events` row per run; cleanup limited to rows older than 90 days |
+| FR-017, FR-027, FR-028, FR-029, SC-013, SC-016 | `web_sessions` policies (own row only, 7-day and 30-day limits in `USING`, delete-all for the verified subject); cleanup of expired rows at the provider |
+| FR-016, FR-026 | `rate_events`, countable only for the request's own `client_hash` |
+| FR-034 | `key_id` for re-encryption; deleting all `web_sessions` and provider sessions |
+| FR-037 | `backup_run` audit row; the export connection is the owner role, used only by the nightly job |
+| FR-033 | Revoked privileges and data API exposure settings for the built-in roles (tasks.md) |
